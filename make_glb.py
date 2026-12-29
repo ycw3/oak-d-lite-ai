@@ -52,34 +52,46 @@ def read_mtl(path):
     return textures
 
 
-def find_up(triangles, max_tilt=60):
-    """Which way is up, from the floor and tabletops in (n, 3, 3) z-up triangles. None if unclear.
+def find_up(triangles, max_tilt=60, thickness=0.03):
+    """Which way is up, from the largest flat surface (floor or tabletop) in (n, 3, 3) z-up triangles.
 
     Without an IMU, RTAB-Map takes the camera's first orientation as level, so a scan that started
-    with the camera pointing down comes out tilted by that angle.
+    with the camera pointing down comes out tilted by that angle. Returns None if nothing is flat.
     """
     normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+    centers = triangles.mean(axis=1)
     # The scan was made from around the origin, so that is the side surfaces should face.
-    if np.einsum("ij,ij", normals, triangles.mean(axis=1)) > 0:
+    if np.einsum("ij,ij", normals, centers) > 0:
         normals = -normals
     areas = np.linalg.norm(normals, axis=1)
-    normals, areas = normals[areas > 0] / areas[areas > 0, None], areas[areas > 0]
+    pick = np.random.default_rng(0).choice(len(areas), 20000, p=areas / areas.sum())
+    normals, centers = normals[pick] / areas[pick, None], centers[pick]
 
-    def facing(direction, degrees):
-        return normals @ direction > np.cos(np.radians(degrees))
+    def flattest(up):
+        """The points in the fullest horizontal slab, if `up` is up."""
+        # Scans are bumpy, so normals only have to agree roughly. This is what rejects walls: one
+        # the camera looks down at faces slightly downwards here.
+        facing = np.flatnonzero(normals @ up > np.cos(np.radians(45)))
+        heights = centers[facing] @ up
+        order = np.argsort(heights)
+        ends = np.searchsorted(heights[order], heights[order] + thickness)
+        counts = ends - np.arange(len(order))
+        best = counts.argmax() if len(order) else 0
+        return facing[order[best:best + counts[best]]] if len(order) else facing
 
-    # A wall the camera looks down at faces slightly downwards here, so it is never a candidate.
-    candidates = np.flatnonzero(facing([0, 0, 1], max_tilt))
-    if len(candidates) == 0:
-        return None
-    rng = np.random.default_rng(0)
-    candidates = normals[rng.choice(candidates, 500, p=areas[candidates] / areas[candidates].sum())]
-    up = max(candidates, key=lambda c: areas[facing(c, 10)].sum())
-    for degrees in (10, 10, 5, 5, 5):
-        near = facing(up, degrees)
-        up = areas[near] @ normals[near]
-        up /= np.linalg.norm(up)
-    return up if areas[facing(up, 5)].sum() > 0.05 * areas.sum() else None
+    # Directions spread evenly over the part of the sphere within max_tilt of z, about 3 deg apart.
+    i = np.arange(1200)
+    z = 1 - (i + 0.5) / len(i) * (1 - np.cos(np.radians(max_tilt)))
+    angle = i * np.pi * (3 - np.sqrt(5))
+    directions = np.column_stack([np.cos(angle), np.sin(angle), np.zeros(len(i))])
+    directions = directions * np.sqrt(1 - z**2)[:, None] + z[:, None] * [0, 0, 1]
+    up = max(directions, key=lambda d: len(flattest(d)))
+    for _ in range(10):  # fit a plane to the slab, then find the slab again
+        points = centers[flattest(up)]
+        fit = np.linalg.svd(points - points.mean(axis=0), full_matrices=False)[2][2]
+        up = fit if fit @ up > 0 else -fit
+    level_enough = up[2] > np.cos(np.radians(max_tilt))  # the fit can slide off onto a wall
+    return up if level_enough and len(flattest(up)) > 0.08 * len(pick) else None
 
 
 def rotation_between(a, b):

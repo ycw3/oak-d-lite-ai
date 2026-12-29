@@ -79,6 +79,21 @@ trajectory and loop closures.
 - Depth comes from matching texture, so blank walls, glass and dim rooms leave holes.
 - End where you started, facing the same way, so RTAB-Map can close the loop and remove drift.
 
+### If the model looks broken
+
+```bash
+python check_scan.py recordings/office
+```
+
+This measures the recording and writes `check.jpg`, where the red outlines found in the depth should sit on
+the edges of objects in the colour image.
+
+- **Depth covers less than about a third of the pixels**: use more light and stay 0.4 to 3 m away. Adding
+  `--decimation 1` to `rtabmap-export` uses every depth pixel instead of 1 in 16, which fills some holes.
+- **Depth is more than about 6 px off the colour**, or the two halves are off in opposite directions: the
+  colour and depth images don't line up, so pictures land beside the objects they belong to.
+- **Neighbouring photos disagree by more than about 2 px**: the camera's path is wrong. Move more slowly.
+
 ## View it in VR with LÖVR
 
 RTAB-Map cannot write glTF/GLB, so export a lighter textured OBJ (this replaces `map_mesh.obj`) and
