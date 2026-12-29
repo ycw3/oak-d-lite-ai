@@ -57,17 +57,17 @@ open `map.db` in `rtabmap-databaseViewer` to inspect the trajectory and loop clo
 ## View it in VR with LÖVR
 
 RTAB-Map cannot write glTF/GLB, so export a lighter textured OBJ (this replaces `map_mesh.obj`) and
-convert it with [obj2gltf](https://github.com/CesiumGS/obj2gltf), which needs Node.js:
+convert it with `make_glb.py`:
 
 ```bash
 rtabmap-export --mesh --texture --texture_size 4096 --poisson_size 0.06 --max_range 3 recordings/office/map.db
 ```
 
 ```bash
-npx obj2gltf -i recordings/office/map_mesh.obj -o recordings/office/office.glb --inputUpAxis Z --outputUpAxis Y
+python make_glb.py recordings/office/map_mesh.obj recordings/office/office.glb
 ```
 
-The axis flags are needed because RTAB-Map uses Z as up and [LÖVR](https://lovr.org) uses Y. Put
+This also turns RTAB-Map's Z-up axes into the Y-up that glTF and [LÖVR](https://lovr.org) use. Put
 `office.glb` in your LÖVR project folder, next to this `main.lua`:
 
 ```lua
@@ -89,9 +89,9 @@ If the frame rate drops, raise `--poisson_size` (the target triangle size in met
 
 | `--poisson_size` | Triangles | GLB size |
 | --- | --- | --- |
-| 0.03 (default) | 185k | 25 MB |
-| 0.06 | 43k | 10 MB |
-| 0.12 | 10k | 6 MB |
+| 0.03 (default) | 185k | 9.6 MB |
+| 0.06 | 43k | 6.3 MB |
+| 0.12 | 10k | 5.6 MB |
 
 Don't rely on `--max_polygons`: the RTAB-Map 0.22.1 build this was tested with ignored it silently.
 
