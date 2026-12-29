@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Turn the colour images of a recording into a video, for tools that work from one camera.
 
+Only needed for recordings without a video.h264, which is sharper: made with an older record.py, or
+with --no-video.
+
     python make_video.py recordings/office
 """
 import argparse
@@ -14,6 +17,8 @@ def main():
     parser.add_argument("recording", type=Path)
     parser.add_argument("output", nargs="?", type=Path, help="default: <recording>/video.avi")
     args = parser.parse_args()
+    if (args.recording / "video.h264").exists():
+        parser.error(f"this recording already has a sharper video: {args.recording / 'video.h264'}")
     output = args.output or args.recording / "video.avi"
     if output.suffix.lower() != ".avi":
         parser.error("the output must end in .avi")

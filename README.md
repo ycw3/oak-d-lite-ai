@@ -153,15 +153,14 @@ Don't rely on `--max_polygons`: the RTAB-Map 0.22.1 build this was tested with i
 
 The OAK-D Lite measures depth by matching texture, so white walls, desks and screens come out badly
 however it is processed. [room2glb](https://github.com/ycw3/slam-ai) predicts depth with a neural network
-instead, which copes with those, and it works on these recordings too:
+instead, which copes with those, and it works on the 1080p video in these recordings too:
 
 ```bash
-python make_video.py recordings/office
+room2glb recordings/office/video.h264 -o office.glb
 ```
 
-```bash
-room2glb recordings/office/video.avi -o office.glb
-```
+Recordings made before `record.py` saved a video don't have one. `python make_video.py recordings/office`
+makes a 640x480 `video.avi` from their images, to use instead.
 
 The network can only guess how big the room is. The camera's stereo depth can measure that:
 
@@ -172,7 +171,7 @@ python check_scale.py recordings/office office.glb
 This prints the correction to apply, for example:
 
 ```bash
-room2glb recordings/office/video.avi -o office.glb --resume --scale 0.93
+room2glb recordings/office/video.h264 -o office.glb --resume --scale 0.93
 ```
 
 The result is already upright, with the floor at height 0, so in LÖVR draw it with
@@ -186,10 +185,19 @@ The result is already upright, with the floor at height 0, so in LÖVR draw it w
 | `depth/<stamp>.png` | 16-bit depth in mm, registered to the colour image, 0 = none |
 | `calibration.yaml` | colour intrinsics, RTAB-Map/ROS format |
 | `imu.csv` | raw gyro and accelerometer at 200 Hz, EuRoC format (absent if the camera has no IMU) |
+| `video.h264` | 1920x1080 colour at 30 Mbit/s, as the camera encoded it, lens distortion included |
+| `video.csv` | capture time of each video frame, one per line |
 | `info.json` | device details and `imu_local_transform` (3x4, IMU to RTAB-Map's base frame) |
 
-Stamps are capture times in seconds, shared by the images and the IMU. Expect about 0.5 GB per minute
-at 30 fps.
+Stamps are capture times in seconds, shared by the images, the video and the IMU. Expect about 0.7 GB per
+minute at 30 fps, of which 0.2 GB is video (`--no-video` leaves it out).
+
+The video shows the same width as the images but less height, because 1080p is 16:9 and they are 4:3. Some
+players can't open a bare `.h264` file. This wraps it in an ordinary one without changing the picture:
+
+```bash
+ffmpeg -framerate 30 -i recordings/office/video.h264 -c copy recordings/office/video.mp4
+```
 
 ### Opening it in the RTAB-Map GUI
 

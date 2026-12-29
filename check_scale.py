@@ -4,7 +4,7 @@
     python check_scale.py recordings/office office.glb
 
 room2glb (https://github.com/ycw3/slam-ai) guesses the size of a room from its looks. The model must
-have been made from the video that make_video.py wrote for this recording.
+have been made from this recording's video.h264, or, if it has none, from make_video.py's video.
 """
 import argparse
 import json
@@ -56,9 +56,22 @@ def main():
     work = args.work or args.model.with_name(args.model.stem + "_work")
 
     names = sorted((p.stem for p in (args.recording / "rgb").glob("*.jpg")), key=float)
+    stamps = np.array([float(n) for n in names])
+    video = args.recording / "video.csv"
+    video_stamps = np.loadtxt(video, ndmin=1) if video.exists() else stamps
+
+    def depth_at(frame):
+        """The depth image taken at the same moment as a video frame, or None if that one is missing."""
+        if frame >= len(video_stamps):
+            return None
+        nearest = np.abs(stamps - video_stamps[frame]).argmin()
+        return names[nearest] if abs(stamps[nearest] - video_stamps[frame]) < 0.01 else None
+
     frames = {f["name"]: f["frame"] for f in json.loads((work / "images/keyframes.json").read_text())
               if "frame" in f}
-    cameras = [c for c in json.loads((work / "cameras.json").read_text()) if c["name"] in frames]
+    cameras = [(c, depth_at(frames[c["name"]]))
+               for c in json.loads((work / "cameras.json").read_text()) if c["name"] in frames]
+    cameras = [(camera, name) for camera, name in cameras if name]
     fs = cv2.FileStorage(str(args.recording / "calibration.yaml"), cv2.FILE_STORAGE_READ)
     data = fs.getNode("camera_matrix").getNode("data")
     fx, cx, fy, cy = (data.at(i).real() for i in (0, 2, 4, 5))
@@ -66,9 +79,8 @@ def main():
 
     step = 8  # compare on a coarse grid, so that the samples leave no gaps
     ratios = []
-    for camera in cameras[::max(1, len(cameras) // 40)]:
-        path = args.recording / "depth" / f"{names[frames[camera['name']]]}.png"
-        depth = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+    for camera, name in cameras[::max(1, len(cameras) // 40)]:
+        depth = cv2.imread(str(args.recording / "depth" / f"{name}.png"), cv2.IMREAD_UNCHANGED)
         if depth is None:
             continue
         stereo = clean_depth(depth, fx)[step // 2::step, step // 2::step] / 1000

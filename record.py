@@ -6,12 +6,15 @@
     <recording>/calibration.yaml     colour camera intrinsics (RTAB-Map/ROS format)
     <recording>/imu.csv              raw gyro + accelerometer (EuRoC format)
     <recording>/info.json            device details and the IMU mounting transform
+    <recording>/video.h264           1080p colour video, for room2glb and similar tools
+    <recording>/video.csv            capture time of each video frame, in seconds
 
 An rgb/depth pair shares its file name, which is the capture time in seconds.
 """
 import argparse
 import csv
 import json
+import re
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -25,6 +28,8 @@ LEFT = dai.CameraBoardSocket.CAM_B
 RIGHT = dai.CameraBoardSocket.CAM_C
 SIZE = (640, 480)  # native resolution of the OAK-D Lite's stereo pair
 IMU_HZ = 200
+VIDEO_SIZE = (1920, 1080)
+VIDEO_BITRATE = 30_000_000  # about 4 MB/s, which also fits through USB 2
 
 # RTAB-Map's robot frame is x forward, y left, z up; camera frames are x right, y down, z forward.
 BASE_FROM_OPTICAL = np.array([[0, 0, 1, 0], [-1, 0, 0, 0], [0, -1, 0, 0], [0, 0, 0, 1.0]])
@@ -46,6 +51,9 @@ class Recording:
         self.frames = 0
         self._imu_file = None
         self._last_imu_ns = 0
+        self.video_frames = 0
+        self._video_file = None
+        self._video_headers = b""
 
     def write_calibration(self, K, size):
         def matrix(name, m):
@@ -97,19 +105,47 @@ class Recording:
             self._imu_csv.writerow([ns, *gyro, *accel])
             self._last_imu_ns = ns
 
+    def add_video(self, stamp, data):
+        """Appends one H.264 picture as the camera encoded it. Call it from the start of the stream.
+
+        Writing begins at the first picture that can be decoded on its own after the first frame.
+        """
+        parts = {}  # where each kind of H.264 unit starts: 7 = stream headers, 5 = complete picture
+        for start in re.finditer(rb"\x00\x00\x01(.)", data[:1024], re.DOTALL):
+            parts.setdefault(start[1][0] & 31, start.start())
+        if 7 in parts:
+            self._video_headers = data[:parts.get(5, len(data))]
+        if self._video_file is None:
+            if self.frames == 0 or 5 not in parts:
+                return
+            self._video_file = open(self.path / "video.h264", "wb")
+            self._video_stamps = open(self.path / "video.csv", "w")
+            if 7 not in parts:
+                self._video_file.write(self._video_headers)
+        self._video_file.write(data)
+        self._video_stamps.write(f"{stamp:.6f}\n")
+        self.video_frames += 1
+
     def close(self):
         if self._imu_file is not None:
             self._imu_file.close()
+        if self._video_file is not None:
+            self._video_file.close()
+            self._video_stamps.close()
 
 
-def widest_mode(camera, fps):
-    """The colour sensor mode that sees the most, so our 4:3 image isn't cut from a 16:9 one."""
+def widest_mode(camera, fps, minimum=(0, 0)):
+    """The colour sensor mode that sees the most, so our 4:3 image isn't cut from a 16:9 one.
+
+    Modes smaller than `minimum` are only used if there is nothing else.
+    """
     modes = [
         m for m in camera.configs
         if m.type == dai.CameraSensorType.COLOR and not m.hfr and m.minFps <= fps <= m.maxFps
     ]
     if not modes:
         return None  # let DepthAI choose
+    modes = [m for m in modes if m.width >= minimum[0] and m.height >= minimum[1]] or modes
     best = max(modes, key=lambda m: (m.fov.width * m.fov.height, -m.width * m.height))
     return best.width, best.height
 
@@ -126,10 +162,11 @@ def imu_to_base(calib):
     return BASE_FROM_OPTICAL @ OPTICAL_FROM_BMI270, "OAK-D Lite board spec"
 
 
-def build_pipeline(pipeline, device, calib, fps, confidence):
-    """Returns (queue of synced rgb+depth, queue of IMU packets or None)."""
+def build_pipeline(pipeline, device, calib, fps, confidence, video):
+    """Returns queues of synced rgb+depth, of IMU packets and of encoded video (None if there is none)."""
     camera = next(c for c in device.getConnectedCameraFeatures() if c.socket == RGB)
-    rgb = pipeline.create(dai.node.Camera).build(RGB, widest_mode(camera, fps), fps)
+    rgb = pipeline.create(dai.node.Camera).build(
+        RGB, widest_mode(camera, fps, VIDEO_SIZE if video else (0, 0)), fps)
     if camera.hasAutofocus and calib.getLensPosition(RGB) > 0:
         # Focusing moves the lens and changes the intrinsics: hold the position it was calibrated at.
         rgb.initialControl.setManualFocus(calib.getLensPosition(RGB))
@@ -152,20 +189,31 @@ def build_pipeline(pipeline, device, calib, fps, confidence):
     stereo.depth.link(sync.inputs["depth"])
     frames = sync.out.createOutputQueue(maxSize=15, blocking=False)
 
+    encoded = None
+    if video:
+        # Not undistorted: room2glb and the like work out the lens themselves. Encoded on the camera,
+        # because raw 1080p is over 90 MB/s at 30 fps, far more than USB 2 carries.
+        big = rgb.requestOutput(VIDEO_SIZE, type=dai.ImgFrame.Type.NV12, fps=fps)
+        encoder = pipeline.create(dai.node.VideoEncoder).build(
+            big, bitrate=VIDEO_BITRATE, frameRate=fps, keyframeFrequency=max(1, round(fps / 2)),
+            profile=dai.VideoEncoderProperties.Profile.H264_HIGH)
+        # Losing one packet would spoil the video until the next keyframe, so leave plenty of room.
+        encoded = encoder.out.createOutputQueue(maxSize=300, blocking=False)
+
     if device.getConnectedIMU() in ("", "NONE"):  # early Kickstarter units have no IMU
-        return frames, None
+        return frames, None, encoded
     imu = pipeline.create(dai.node.IMU)
     imu.enableIMUSensor([dai.IMUSensor.ACCELEROMETER_RAW, dai.IMUSensor.GYROSCOPE_RAW], IMU_HZ)
     imu.setBatchReportThreshold(5)
     imu.setMaxBatchReports(20)
-    return frames, imu.out.createOutputQueue(maxSize=200, blocking=False)
+    return frames, imu.out.createOutputQueue(maxSize=200, blocking=False), encoded
 
 
 def seconds(message):
     return message.getTimestampDevice().total_seconds()
 
 
-def record(pipeline, frames, imu, recording, duration, warmup, preview):
+def record(pipeline, frames, imu, video, recording, duration, warmup, preview):
     """Runs until 'q', Ctrl-C or `duration`.
 
     Returns (first stamp, last stamp, worst rgb/depth gap, average share of pixels with depth).
@@ -185,6 +233,8 @@ def record(pipeline, frames, imu, recording, duration, warmup, preview):
                 for packet in message.packets:
                     a, g = packet.acceleroMeter, packet.gyroscope
                     recording.add_imu(seconds(a) + to_epoch, (g.x, g.y, g.z), (a.x, a.y, a.z))
+            for message in video.tryGetAll() if video else ():
+                recording.add_video(seconds(message) + to_epoch, message.getData().tobytes())
             if seconds(rgb) - started < warmup:  # auto-exposure is still settling
                 continue
 
@@ -223,6 +273,7 @@ def main():
     parser.add_argument("--confidence", type=int, default=55, choices=range(256), metavar="0-255",
                         help="how sure depth must be to be kept: lower fills more of the picture "
                              "but adds mistakes (default: 55)")
+    parser.add_argument("--no-video", action="store_true", help="don't record the 1080p video")
     parser.add_argument("--no-preview", action="store_true", help="don't open a window")
     args = parser.parse_args()
     if args.output.exists():
@@ -231,7 +282,8 @@ def main():
     with dai.Pipeline() as pipeline:
         device = pipeline.getDefaultDevice()
         calib = device.readCalibration()
-        frames, imu = build_pipeline(pipeline, device, calib, args.fps, args.confidence)
+        frames, imu, video = build_pipeline(pipeline, device, calib, args.fps, args.confidence,
+                                            not args.no_video)
 
         recording = Recording(args.output)
         info = {"device": device.getDeviceName(), "usb": device.getUsbSpeed().name, "fps": args.fps,
@@ -245,7 +297,7 @@ def main():
 
         pipeline.start()
         try:
-            first, last, gap, covered = record(pipeline, frames, imu, recording,
+            first, last, gap, covered = record(pipeline, frames, imu, video, recording,
                                                args.duration, warmup=1.0, preview=not args.no_preview)
         finally:
             recording.close()
@@ -258,6 +310,10 @@ def main():
     if fps < 0.9 * args.fps:
         print(f"Warning: frames were dropped ({fps:.1f} of {args.fps:g} fps). "
               "Use a USB 3 cable and a fast disk, or lower --fps.")
+    if not args.no_video:
+        print(f"{recording.video_frames} video frames, {VIDEO_SIZE[0]}x{VIDEO_SIZE[1]}")
+        if recording.video_frames < 0.9 * args.fps * (last - first) - args.fps:
+            print("Warning: the video has gaps or is missing. Try a USB 3 cable or a lower --fps.")
     print(f"Depth covers {100 * covered:.0f}% of the picture.")
     if covered < 0.35:
         print("Warning: that is too little for a good model. Add light, stay 0.4 to 3 m away, "
