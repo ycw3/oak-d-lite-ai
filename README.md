@@ -51,7 +51,8 @@ done
 python record.py recordings/office
 ```
 
-Press `q` or Ctrl-C to stop. The preview darkens pixels that have no depth.
+Press `q` or Ctrl-C to stop. The preview darkens pixels that have no depth. Blank walls and screens always
+are, but if most of the picture is dark, add light or try `--confidence 15` (the default is 55).
 
 ```bash
 python make_db.py recordings/office
@@ -88,8 +89,10 @@ python check_scan.py recordings/office
 This measures the recording and writes `check.jpg`, where the red outlines found in the depth should sit on
 the edges of objects in the colour image.
 
-- **Depth covers less than about a third of the pixels**: use more light and stay 0.4 to 3 m away. Adding
-  `--decimation 1` to `rtabmap-export` uses every depth pixel instead of 1 in 16, which fills some holes.
+- **Depth covers less than about a third of the pixels**: neighbouring triangles take their pictures from
+  different photos, which looks like shattered glass. Record again with more light or a lower
+  `--confidence`, 0.4 to 3 m away. To get the most out of the recording you have, add
+  `--decimation 1 --texture_depth_error -1 --texture_d2c` to `rtabmap-export`.
 - **Depth is more than about 6 px off the colour**, or the two halves are off in opposite directions: the
   colour and depth images don't line up, so pictures land beside the objects they belong to.
 - **Neighbouring photos disagree by more than about 2 px**: the camera's path is wrong. Move more slowly.

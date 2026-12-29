@@ -126,7 +126,7 @@ def imu_to_base(calib):
     return BASE_FROM_OPTICAL @ OPTICAL_FROM_BMI270, "OAK-D Lite board spec"
 
 
-def build_pipeline(pipeline, device, calib, fps):
+def build_pipeline(pipeline, device, calib, fps, confidence):
     """Returns (queue of synced rgb+depth, queue of IMU packets or None)."""
     camera = next(c for c in device.getConnectedCameraFeatures() if c.socket == RGB)
     rgb = pipeline.create(dai.node.Camera).build(RGB, widest_mode(camera, fps), fps)
@@ -142,7 +142,8 @@ def build_pipeline(pipeline, device, calib, fps):
     stereo.setLeftRightCheck(True)  # drops occluded pixels; required to align depth to rgb
     stereo.setSubpixel(True)  # finer depth steps beyond ~1 m
     stereo.setRectifyEdgeFillColor(0)
-    stereo.initialConfig.setConfidenceThreshold(200)  # same as RTAB-Map's own DepthAI driver
+    # DepthAI 3 keeps matches ABOVE this. (It was the other way round in DepthAI 2.)
+    stereo.initialConfig.setConfidenceThreshold(confidence)
     rgb_out.link(stereo.inputAlignTo)
 
     sync = pipeline.create(dai.node.Sync)
@@ -165,9 +166,13 @@ def seconds(message):
 
 
 def record(pipeline, frames, imu, recording, duration, warmup, preview):
-    """Runs until 'q', Ctrl-C or `duration`. Returns (first stamp, last stamp, worst rgb/depth gap)."""
+    """Runs until 'q', Ctrl-C or `duration`.
+
+    Returns (first stamp, last stamp, worst rgb/depth gap, average share of pixels with depth).
+    """
     first = last = to_epoch = started = None
     worst_gap = 0.0
+    covered = []
     try:
         while pipeline.isRunning():
             group = frames.get()
@@ -194,6 +199,7 @@ def record(pipeline, frames, imu, recording, duration, warmup, preview):
             last = seconds(rgb)
             worst_gap = max(worst_gap, abs(last - seconds(depth)))
             recording.add_frame(last + to_epoch, image, depth_mm)
+            covered.append(np.count_nonzero(depth_mm) / depth_mm.size)
 
             if preview:
                 image[depth_mm == 0] //= 4  # darken what has no depth
@@ -204,7 +210,7 @@ def record(pipeline, frames, imu, recording, duration, warmup, preview):
                 break
     except KeyboardInterrupt:
         pass
-    return first, last, worst_gap
+    return first, last, worst_gap, float(np.mean(covered)) if covered else 0.0
 
 
 def main():
@@ -214,6 +220,9 @@ def main():
                         help="new folder to create (default: recordings/<date>-<time>)")
     parser.add_argument("--fps", type=float, default=30)
     parser.add_argument("--duration", type=float, help="stop after this many seconds")
+    parser.add_argument("--confidence", type=int, default=55, choices=range(256), metavar="0-255",
+                        help="how sure depth must be to be kept: lower fills more of the picture "
+                             "but adds mistakes (default: 55)")
     parser.add_argument("--no-preview", action="store_true", help="don't open a window")
     args = parser.parse_args()
     if args.output.exists():
@@ -222,10 +231,11 @@ def main():
     with dai.Pipeline() as pipeline:
         device = pipeline.getDefaultDevice()
         calib = device.readCalibration()
-        frames, imu = build_pipeline(pipeline, device, calib, args.fps)
+        frames, imu = build_pipeline(pipeline, device, calib, args.fps, args.confidence)
 
         recording = Recording(args.output)
-        info = {"device": device.getDeviceName(), "usb": device.getUsbSpeed().name, "fps": args.fps}
+        info = {"device": device.getDeviceName(), "usb": device.getUsbSpeed().name, "fps": args.fps,
+                "confidence": args.confidence}
         if imu:
             transform, source = imu_to_base(calib)
             info["imu_local_transform"] = transform[:3].ravel().tolist()
@@ -235,8 +245,8 @@ def main():
 
         pipeline.start()
         try:
-            first, last, gap = record(pipeline, frames, imu, recording,
-                                      args.duration, warmup=1.0, preview=not args.no_preview)
+            first, last, gap, covered = record(pipeline, frames, imu, recording,
+                                               args.duration, warmup=1.0, preview=not args.no_preview)
         finally:
             recording.close()
 
@@ -248,6 +258,10 @@ def main():
     if fps < 0.9 * args.fps:
         print(f"Warning: frames were dropped ({fps:.1f} of {args.fps:g} fps). "
               "Use a USB 3 cable and a fast disk, or lower --fps.")
+    print(f"Depth covers {100 * covered:.0f}% of the picture.")
+    if covered < 0.35:
+        print("Warning: that is too little for a good model. Add light, stay 0.4 to 3 m away, "
+              "or lower --confidence.")
     print(f"Next: python make_db.py {args.output}")
 
 
