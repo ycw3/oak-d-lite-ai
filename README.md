@@ -149,6 +149,35 @@ with a 4096 px texture:
 
 Don't rely on `--max_polygons`: the RTAB-Map 0.22.1 build this was tested with ignored it silently.
 
+## Better models of plain rooms: use the colour images only
+
+The OAK-D Lite measures depth by matching texture, so white walls, desks and screens come out badly
+however it is processed. [room2glb](https://github.com/ycw3/slam-ai) predicts depth with a neural network
+instead, which copes with those, and it works on these recordings too:
+
+```bash
+python make_video.py recordings/office
+```
+
+```bash
+room2glb recordings/office/video.avi -o office.glb
+```
+
+The network can only guess how big the room is. The camera's stereo depth can measure that:
+
+```bash
+python check_scale.py recordings/office office.glb
+```
+
+This prints the correction to apply, for example:
+
+```bash
+room2glb recordings/office/video.avi -o office.glb --resume --scale 0.93
+```
+
+The result is already upright, with the floor at height 0, so in LÖVR draw it with
+`pass:draw(model, 0, 0, 0)`.
+
 ## Recording format
 
 | File | Contents |
