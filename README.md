@@ -54,6 +54,47 @@ open `map.db` in `rtabmap-databaseViewer` to inspect the trajectory and loop clo
 - Depth comes from matching texture, so blank walls, glass and dim rooms leave holes.
 - End where you started, facing the same way, so RTAB-Map can close the loop and remove drift.
 
+## View it in VR with LÖVR
+
+RTAB-Map cannot write glTF/GLB, so export a lighter textured OBJ (this replaces `map_mesh.obj`) and
+convert it with `make_glb.py`:
+
+```bash
+rtabmap-export --mesh --texture --texture_size 4096 --poisson_size 0.06 --max_range 3 recordings/office/map.db
+```
+
+```bash
+python make_glb.py recordings/office/map_mesh.obj recordings/office/office.glb
+```
+
+This also turns RTAB-Map's Z-up axes into the Y-up that glTF and [LÖVR](https://lovr.org) use. Put
+`office.glb` in your LÖVR project folder, next to this `main.lua`:
+
+```lua
+function lovr.load()
+  model = lovr.graphics.newModel('office.glb')
+end
+
+function lovr.draw(pass)
+  -- 1.3 = height of the camera above the floor when you started recording, in metres
+  pass:draw(model, 0, 1.3, 0, 1, math.pi / 2, 0, 1, 0)
+end
+```
+
+The model is life-size and its origin is where the camera started, so it has to be raised by that
+height. The 90 degree turn makes the direction the camera first faced "forward" in LÖVR.
+
+If the frame rate drops, raise `--poisson_size` (the target triangle size in metres) or lower
+`--texture_size`. For a simulated 5 x 4 m room with a 4096 px texture:
+
+| `--poisson_size` | Triangles | GLB size |
+| --- | --- | --- |
+| 0.03 (default) | 185k | 9.6 MB |
+| 0.06 | 43k | 6.3 MB |
+| 0.12 | 10k | 5.6 MB |
+
+Don't rely on `--max_polygons`: the RTAB-Map 0.22.1 build this was tested with ignored it silently.
+
 ## Recording format
 
 | File | Contents |
