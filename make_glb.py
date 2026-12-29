@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Convert a textured OBJ from `rtabmap-export --mesh --texture` into a GLB (binary glTF).
 
-Turns RTAB-Map's z-up axes into glTF's y-up, and embeds the textures without re-encoding them.
+Levels the model, turns RTAB-Map's z-up axes into glTF's y-up, and embeds the textures without
+re-encoding them.
 """
 import argparse
 import json
@@ -49,6 +50,43 @@ def read_mtl(path):
         elif kind == "map_Kd":
             textures[material] = path.parent / rest
     return textures
+
+
+def find_up(triangles, max_tilt=60):
+    """Which way is up, from the floor and tabletops in (n, 3, 3) z-up triangles. None if unclear.
+
+    Without an IMU, RTAB-Map takes the camera's first orientation as level, so a scan that started
+    with the camera pointing down comes out tilted by that angle.
+    """
+    normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+    # The scan was made from around the origin, so that is the side surfaces should face.
+    if np.einsum("ij,ij", normals, triangles.mean(axis=1)) > 0:
+        normals = -normals
+    areas = np.linalg.norm(normals, axis=1)
+    normals, areas = normals[areas > 0] / areas[areas > 0, None], areas[areas > 0]
+
+    def facing(direction, degrees):
+        return normals @ direction > np.cos(np.radians(degrees))
+
+    # A wall the camera looks down at faces slightly downwards here, so it is never a candidate.
+    candidates = np.flatnonzero(facing([0, 0, 1], max_tilt))
+    if len(candidates) == 0:
+        return None
+    rng = np.random.default_rng(0)
+    candidates = normals[rng.choice(candidates, 500, p=areas[candidates] / areas[candidates].sum())]
+    up = max(candidates, key=lambda c: areas[facing(c, 10)].sum())
+    for degrees in (10, 10, 5, 5, 5):
+        near = facing(up, degrees)
+        up = areas[near] @ normals[near]
+        up /= np.linalg.norm(up)
+    return up if areas[facing(up, 5)].sum() > 0.05 * areas.sum() else None
+
+
+def rotation_between(a, b):
+    """The smallest rotation that turns unit vector a into b."""
+    v = np.cross(a, b)
+    cross = np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
+    return np.eye(3) + cross + cross @ cross / (1 + a @ b)
 
 
 class Glb:
@@ -118,10 +156,19 @@ def main():
     parser = argparse.ArgumentParser(description="Convert a textured RTAB-Map OBJ into a GLB.")
     parser.add_argument("obj", type=Path)
     parser.add_argument("output", nargs="?", type=Path, help="default: the OBJ's name with .glb")
+    parser.add_argument("--no-level", action="store_true",
+                        help="don't rotate the model to make its floor and tabletops horizontal")
     args = parser.parse_args()
     output = args.output or args.obj.with_suffix(".glb")
 
     positions, uvs, triangles, textures = read_obj(args.obj)
+    if not args.no_level:
+        up = find_up(positions[np.concatenate(list(triangles.values()))[:, :, 0]])
+        if up is None:
+            print("No clear floor or tabletop found, so the model was not levelled.")
+        else:
+            positions = positions @ rotation_between(up, np.array([0, 0, 1])).T
+            print(f"Levelled the model: it was tilted by {np.degrees(np.arccos(min(up[2], 1))):.1f} deg.")
     positions = positions[:, [0, 2, 1]] * [1, 1, -1]  # z up -> y up
     uvs = uvs * [1, -1] + [0, 1]  # OBJ counts v from the bottom of the image, glTF from the top
 

@@ -62,11 +62,14 @@ rtabmap-reprocess -odom --Rtabmap/DetectionRate 2 recordings/office/raw.db recor
 ```
 
 ```bash
-rtabmap-export --mesh --texture --max_range 3 recordings/office/map.db
+rtabmap-export --mesh --texture --high_gain 0 --max_range 3 recordings/office/map.db
 ```
 
-The model is written next to `map.db` as `map_mesh.obj`. Use `--cloud` instead for a point cloud, or
-open `map.db` in `rtabmap-databaseViewer` to inspect the trajectory and loop closures.
+The model is written next to `map.db` as `map_mesh.obj`. `--high_gain 0` keeps the colours close to
+what was recorded; by default RTAB-Map brightens the texture until its lightest 10% is plain white.
+
+Use `--cloud` instead for a point cloud, or open `map.db` in `rtabmap-databaseViewer` to inspect the
+trajectory and loop closures.
 
 ### Scanning well
 
@@ -82,14 +85,16 @@ RTAB-Map cannot write glTF/GLB, so export a lighter textured OBJ (this replaces 
 convert it with `make_glb.py`:
 
 ```bash
-rtabmap-export --mesh --texture --texture_size 4096 --poisson_size 0.06 --max_range 3 recordings/office/map.db
+rtabmap-export --mesh --texture --texture_size 4096 --high_gain 0 --max_range 3 recordings/office/map.db
 ```
 
 ```bash
 python make_glb.py recordings/office/map_mesh.obj recordings/office/office.glb
 ```
 
-This also turns RTAB-Map's Z-up axes into the Y-up that glTF and [LÖVR](https://lovr.org) use. Put
+This also levels the model by its floor and tabletops, and turns RTAB-Map's Z-up axes into the Y-up that
+glTF and [LÖVR](https://lovr.org) use. Levelling matters most for the early OAK-D Lites that have no IMU
+(`record.py` prints `IMU none`): their maps are tilted by however the camera was held at the start. Put
 `office.glb` in your LÖVR project folder, next to this `main.lua`:
 
 ```lua
@@ -106,8 +111,12 @@ end
 The model is life-size and its origin is where the camera started, so it has to be raised by that
 height. The 90 degree turn makes the direction the camera first faced "forward" in LÖVR.
 
-If the frame rate drops, raise `--poisson_size` (the target triangle size in metres) or lower
-`--texture_size`. For a simulated 5 x 4 m room with a 4096 px texture:
+`--poisson_size` is the target triangle size in metres. Things smaller than a few triangles break up into
+shards that show mismatched pieces of different photos, so lower it to 0.02 for a desk or other small
+objects. RTAB-Map can only halve or double the real size, so small changes may do nothing.
+
+If the frame rate drops, raise `--poisson_size` or lower `--texture_size`. For a simulated 5 x 4 m room
+with a 4096 px texture:
 
 | `--poisson_size` | Triangles | GLB size |
 | --- | --- | --- |

@@ -128,6 +128,9 @@ def main():
         info = json.loads((args.recording / "info.json").read_text())
         base_from_imu = np.array(info["imu_local_transform"]).reshape(3, 4)[:, :3]
         gravity = orientations(args.recording / "imu.csv", base_from_imu, stamps)
+    else:
+        print("No IMU data: the map will be tilted by however the camera was held at the start. "
+              "make_glb.py levels it.")
 
     db = sqlite3.connect(output)
     db.executescript(SCHEMA)
