@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Pack a recording from record.py into one RTAB-Map database of raw frames.
 
-The result has images, calibration, time stamps and gravity, but no poses and no map yet.
+The result has images, calibration, time stamps and gravity, but no poses and no map yet. Depth is
+cleaned on the way: stereo guesses on blank surfaces, and a mesh goes through every wrong point.
 RTAB-Map computes those from it, either headless:
 
     rtabmap-reprocess -odom raw.db map.db
@@ -12,6 +13,7 @@ import argparse
 import json
 import sqlite3
 import struct
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import cv2
@@ -52,6 +54,7 @@ CREATE UNIQUE INDEX IDX_node_label ON Node (label);
 CREATE UNIQUE INDEX IDX_Statistics_id ON Statistics (id);
 """
 GRAVITY_LINK = 9  # rtabmap::Link::kGravity
+BASELINE = 0.075  # metres between the OAK-D Lite's stereo cameras
 
 
 def pack_calibration(path):
@@ -70,6 +73,57 @@ def pack_calibration(path):
     values = [v for m in doubles for v in m]
     return struct.pack(f"={len(header)}i{len(values)}d{len(local_transform)}f",
                        *header, *values, *local_transform)
+
+
+def clean_depth(depth_mm, focal, window=31, tolerance=1.5, plane_window=15):
+    """Removes depth its surroundings disagree with, and fills small gaps in smooth surfaces.
+
+    Works on disparity (pixels between the stereo images), where errors are the same size at any
+    distance. `tolerance` is in those pixels.
+    """
+    def mean(image, size):
+        return cv2.boxFilter(image, cv2.CV_32F, (size, size), borderType=cv2.BORDER_CONSTANT)
+
+    scale = focal * BASELINE * 1000
+    measured = depth_mm > scale / 200  # the camera can't match things closer than about 0.2 m
+    if not measured.any():
+        return np.zeros_like(depth_mm)
+    disparity = np.where(measured, scale / np.maximum(depth_mm, 1), 0).astype(np.float32)
+
+    # Keep a pixel if most of the measurements around it say about the same.
+    level = np.where(measured, disparity / tolerance, -2).astype(np.int32)
+    counts = [mean((level == i).astype(np.float32), window) for i in range(level.max() + 1)]
+    counts = [np.zeros_like(disparity), *counts, np.zeros_like(disparity)]
+    agree = np.zeros_like(disparity)
+    for i in range(level.max() + 1):
+        here = level == i
+        agree[here] = (counts[i][here] + counts[i + 1][here] + counts[i + 2][here])
+    keep = measured & (agree > 0.65 * mean(measured.astype(np.float32), window)) & (agree > 0.1)
+
+    # Fit a plane to what was kept around each pixel, and use it where the fit is good.
+    height, width = disparity.shape
+    y, x = np.mgrid[:height, :width].astype(np.float32)
+    x, y = (x - width / 2) / 100, (y - height / 2) / 100
+    weight = keep.astype(np.float32)
+    kept = disparity * weight
+    share = mean(weight, plane_window)
+
+    def average(values):
+        return mean(values, plane_window).astype(np.float64) / np.maximum(share, 1e-6)
+
+    mx, my, md = average(weight * x), average(weight * y), average(kept)
+    xx, yy = average(weight * x * x) - mx**2 + 1e-6, average(weight * y * y) - my**2 + 1e-6
+    xy, xd = average(weight * x * y) - mx * my, average(kept * x) - mx * md
+    yd, dd = average(kept * y) - my * md, average(kept * disparity) - md**2
+    determinant = xx * yy - xy**2
+    slope_x, slope_y = (yy * xd - xy * yd) / determinant, (xx * yd - xy * xd) / determinant
+    error = np.sqrt(np.maximum(dd - slope_x * xd - slope_y * yd, 0))
+    plane = md + slope_x * (x - mx) + slope_y * (y - my)
+    surrounded = np.hypot(x - mx, y - my) < plane_window / 400  # not past the edge of the surface
+    smooth = (share > 0.22) & (error < 0.6) & surrounded & (plane > 0.5)
+
+    result = np.where(smooth, plane, kept)
+    return np.where(result > 0, scale / np.maximum(result, 0.1), 0).clip(0, 65535).astype(np.uint16)
 
 
 def orientations(imu_csv, base_from_imu, stamps, gain=0.5):
@@ -110,6 +164,7 @@ def main():
     parser = argparse.ArgumentParser(description="Pack a recording into an RTAB-Map database.")
     parser.add_argument("recording", type=Path)
     parser.add_argument("output", nargs="?", type=Path, help="default: <recording>/raw.db")
+    parser.add_argument("--raw-depth", action="store_true", help="don't clean the depth images")
     args = parser.parse_args()
     output = args.output or args.recording / "raw.db"
     if output.exists():
@@ -132,25 +187,48 @@ def main():
         print("No IMU data: the map will be tilted by however the camera was held at the start. "
               "make_glb.py levels it.")
 
+    fs = cv2.FileStorage(str(args.recording / "calibration.yaml"), cv2.FILE_STORAGE_READ)
+    focal = fs.getNode("camera_matrix").getNode("data").at(0).real()
+
+    def read_depth(name):
+        path = args.recording / "depth" / f"{name}.png"
+        if args.raw_depth:
+            return path.read_bytes(), 0, 0
+        depth = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+        cleaned = clean_depth(depth, focal)
+        png = cv2.imencode(".png", cleaned, [cv2.IMWRITE_PNG_COMPRESSION, 1])[1].tobytes()
+        return png, np.count_nonzero(depth) / depth.size, np.count_nonzero(cleaned) / depth.size
+
+    if not args.raw_depth:
+        print(f"Cleaning {len(names)} depth images...")
+    coverage = []
     db = sqlite3.connect(output)
     db.executescript(SCHEMA)
     db.execute("INSERT INTO Admin (version) VALUES (?)", (".".join(map(str, SCHEMA_VERSION)),))
-    for i, name in enumerate(names):
-        node = i + 1
-        db.execute("INSERT INTO Node (id, map_id, weight, stamp) VALUES (?, 0, 0, ?)",
-                   (node, stamps[i]))
-        # RTAB-Map stores images as encoded files, so these can go in untouched.
-        db.execute("INSERT INTO Data (id, image, depth, calibration) VALUES (?, ?, ?, ?)",
-                   (node, (args.recording / "rgb" / f"{name}.jpg").read_bytes(),
-                    (args.recording / "depth" / f"{name}.png").read_bytes(), calibration))
-        if gravity is not None:
-            transform = np.hstack([gravity[i], np.zeros((3, 1))]).astype(np.float32)
-            db.execute("INSERT INTO Link (from_id, to_id, type, information_matrix, transform) "
-                       "VALUES (?, ?, ?, ?, ?)",
-                       (node, node, GRAVITY_LINK, np.eye(6).tobytes(), transform.tobytes()))
+    # In batches, so that a long recording doesn't have to fit in memory.
+    with ThreadPoolExecutor() as pool:
+        depths = (depth for start in range(0, len(names), 64)
+                  for depth in pool.map(read_depth, names[start:start + 64]))
+        for i, (name, (depth, *covered)) in enumerate(zip(names, depths)):
+            coverage.append(covered)
+            node = i + 1
+            db.execute("INSERT INTO Node (id, map_id, weight, stamp) VALUES (?, 0, 0, ?)",
+                       (node, stamps[i]))
+            # RTAB-Map stores images as encoded files, so the colour can go in untouched.
+            db.execute("INSERT INTO Data (id, image, depth, calibration) VALUES (?, ?, ?, ?)",
+                       (node, (args.recording / "rgb" / f"{name}.jpg").read_bytes(),
+                        depth, calibration))
+            if gravity is not None:
+                transform = np.hstack([gravity[i], np.zeros((3, 1))]).astype(np.float32)
+                db.execute("INSERT INTO Link (from_id, to_id, type, information_matrix, transform) "
+                           "VALUES (?, ?, ?, ?, ?)",
+                           (node, node, GRAVITY_LINK, np.eye(6).tobytes(), transform.tobytes()))
     db.commit()
     db.close()
 
+    if not args.raw_depth:
+        before, after = 100 * np.mean(coverage, axis=0)
+        print(f"Depth covers {after:.0f}% of the picture ({before:.0f}% before cleaning).")
     print(f"Wrote {output} ({len(names)} frames).")
     print(f"Next: rtabmap-reprocess -odom {output} {output.with_name('map.db')}")
 

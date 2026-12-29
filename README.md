@@ -58,6 +58,9 @@ are, but if most of the picture is dark, add light or try `--confidence 15` (the
 python make_db.py recordings/office
 ```
 
+This also cleans the depth: it drops points that disagree with their surroundings and fills small gaps in
+smooth surfaces. Add `--raw-depth` to skip that if small objects lose too much detail.
+
 ```bash
 rtabmap-reprocess -odom --Rtabmap/DetectionRate 2 recordings/office/raw.db recordings/office/map.db
 ```
@@ -77,7 +80,9 @@ trajectory and loop closures.
 - Hold still for the first two seconds, then move slowly. Blur is the usual reason tracking gets lost.
 - Stay about 0.4 to 3 m from surfaces. The stereo pair cannot see closer, and its error grows with
   the square of the distance.
-- Depth comes from matching texture, so blank walls, glass and dim rooms leave holes.
+- Depth comes from matching texture, so blank walls, white desks, glass and dim rooms leave holes, and
+  glossy screens show the depth of their reflection. Anything with a pattern helps: a newspaper or
+  patterned cloth on the desk, sticky notes on the wall, a picture on the screen.
 - End where you started, facing the same way, so RTAB-Map can close the loop and remove drift.
 
 ### If the model looks broken
