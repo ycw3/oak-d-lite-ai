@@ -23,6 +23,28 @@ sudo udevadm control --reload-rules && sudo udevadm trigger
 Install RTAB-Map 0.20 or newer ([instructions](https://github.com/introlab/rtabmap/wiki/Installation)).
 With ROS 2 it is `sudo apt install ros-$ROS_DISTRO-rtabmap`.
 
+### macOS: using the downloaded app instead of Homebrew
+
+The [releases page](https://github.com/introlab/rtabmap/releases) has prebuilt `.dmg` files, for example
+[0.24.2 for Apple Silicon on macOS Tahoe](https://github.com/introlab/rtabmap/releases/download/0.24.2/RTABMap-0.24.2-Darwin-Tahoe-Apple-Silicon-cv4.dmg).
+Drag `RTABMap.app` into `/Applications`. The command-line tools are inside it, in `Contents/bin`, but they
+look for their libraries in Homebrew's folders, so point them at the copies in the app:
+
+```bash
+DYLD_FRAMEWORK_PATH=/Applications/RTABMap.app/Contents/Frameworks \
+DYLD_LIBRARY_PATH=/Applications/RTABMap.app/Contents/Frameworks \
+/Applications/RTABMap.app/Contents/bin/rtabmap-reprocess -odom --Rtabmap/DetectionRate 2 recordings/office/raw.db recordings/office/map.db
+```
+
+To run the `rtabmap-reprocess` and `rtabmap-export` commands below as written, add this to `~/.zshrc` and
+open a new terminal:
+
+```bash
+for tool in rtabmap-reprocess rtabmap-export; do
+  alias $tool="DYLD_FRAMEWORK_PATH=/Applications/RTABMap.app/Contents/Frameworks DYLD_LIBRARY_PATH=/Applications/RTABMap.app/Contents/Frameworks /Applications/RTABMap.app/Contents/bin/$tool"
+done
+```
+
 ## Use
 
 ```bash
