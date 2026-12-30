@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Convert a textured OBJ from `rtabmap-export --mesh --texture` into a GLB (binary glTF).
 
-Turns RTAB-Map's z-up axes into glTF's y-up, and embeds the textures without re-encoding them.
+Levels the model, turns RTAB-Map's z-up axes into glTF's y-up, and embeds the textures without
+re-encoding them.
 """
 import argparse
 import json
@@ -49,6 +50,55 @@ def read_mtl(path):
         elif kind == "map_Kd":
             textures[material] = path.parent / rest
     return textures
+
+
+def find_up(triangles, max_tilt=60, thickness=0.03):
+    """Which way is up, from the largest flat surface (floor or tabletop) in (n, 3, 3) z-up triangles.
+
+    Without an IMU, RTAB-Map takes the camera's first orientation as level, so a scan that started
+    with the camera pointing down comes out tilted by that angle. Returns None if nothing is flat.
+    """
+    normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+    centers = triangles.mean(axis=1)
+    # The scan was made from around the origin, so that is the side surfaces should face.
+    if np.einsum("ij,ij", normals, centers) > 0:
+        normals = -normals
+    areas = np.linalg.norm(normals, axis=1)
+    pick = np.random.default_rng(0).choice(len(areas), 20000, p=areas / areas.sum())
+    normals, centers = normals[pick] / areas[pick, None], centers[pick]
+
+    def flattest(up):
+        """The points in the fullest horizontal slab, if `up` is up."""
+        # Scans are bumpy, so normals only have to agree roughly. This is what rejects walls: one
+        # the camera looks down at faces slightly downwards here.
+        facing = np.flatnonzero(normals @ up > np.cos(np.radians(45)))
+        heights = centers[facing] @ up
+        order = np.argsort(heights)
+        ends = np.searchsorted(heights[order], heights[order] + thickness)
+        counts = ends - np.arange(len(order))
+        best = counts.argmax() if len(order) else 0
+        return facing[order[best:best + counts[best]]] if len(order) else facing
+
+    # Directions spread evenly over the part of the sphere within max_tilt of z, about 3 deg apart.
+    i = np.arange(1200)
+    z = 1 - (i + 0.5) / len(i) * (1 - np.cos(np.radians(max_tilt)))
+    angle = i * np.pi * (3 - np.sqrt(5))
+    directions = np.column_stack([np.cos(angle), np.sin(angle), np.zeros(len(i))])
+    directions = directions * np.sqrt(1 - z**2)[:, None] + z[:, None] * [0, 0, 1]
+    up = max(directions, key=lambda d: len(flattest(d)))
+    for _ in range(10):  # fit a plane to the slab, then find the slab again
+        points = centers[flattest(up)]
+        fit = np.linalg.svd(points - points.mean(axis=0), full_matrices=False)[2][2]
+        up = fit if fit @ up > 0 else -fit
+    level_enough = up[2] > np.cos(np.radians(max_tilt))  # the fit can slide off onto a wall
+    return up if level_enough and len(flattest(up)) > 0.08 * len(pick) else None
+
+
+def rotation_between(a, b):
+    """The smallest rotation that turns unit vector a into b."""
+    v = np.cross(a, b)
+    cross = np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
+    return np.eye(3) + cross + cross @ cross / (1 + a @ b)
 
 
 class Glb:
@@ -118,10 +168,19 @@ def main():
     parser = argparse.ArgumentParser(description="Convert a textured RTAB-Map OBJ into a GLB.")
     parser.add_argument("obj", type=Path)
     parser.add_argument("output", nargs="?", type=Path, help="default: the OBJ's name with .glb")
+    parser.add_argument("--no-level", action="store_true",
+                        help="don't rotate the model to make its floor and tabletops horizontal")
     args = parser.parse_args()
     output = args.output or args.obj.with_suffix(".glb")
 
     positions, uvs, triangles, textures = read_obj(args.obj)
+    if not args.no_level:
+        up = find_up(positions[np.concatenate(list(triangles.values()))[:, :, 0]])
+        if up is None:
+            print("No clear floor or tabletop found, so the model was not levelled.")
+        else:
+            positions = positions @ rotation_between(up, np.array([0, 0, 1])).T
+            print(f"Levelled the model: it was tilted by {np.degrees(np.arccos(min(up[2], 1))):.1f} deg.")
     positions = positions[:, [0, 2, 1]] * [1, 1, -1]  # z up -> y up
     uvs = uvs * [1, -1] + [0, 1]  # OBJ counts v from the bottom of the image, glTF from the top
 
